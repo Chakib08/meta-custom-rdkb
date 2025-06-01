@@ -5,6 +5,11 @@ unset _RDK_FLAVOR
 TOP_DIR=$(pwd)
 _RDK_FLAVOR="rdkb"
 
+source $TOP_DIR/meta-cmf-raspberrypi/setup-environment
+if [ $? -ne 0 ]; then
+    return 1
+fi
+
 # Add meta-custom-rdkb only if not already present for RDK-B
 if [ "${_RDK_FLAVOR}" = "rdkb" ]
 then
