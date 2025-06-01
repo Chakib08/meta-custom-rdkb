@@ -1,0 +1,28 @@
+#!/bin/bash
+
+unset _RDK_FLAVOR
+
+_RDK_FLAVOR="rdkb"
+
+
+# Add meta-custom-rdkb only if not already present for RDK-B
+if [ "${_RDK_FLAVOR}" = "rdkb" ]
+then
+    if [[ $(grep '^BBLAYERS' conf/bblayers.conf | grep -c 'meta-custom-rdkb') -eq 0 ]] && [[ -d  ../meta-custom-rdkb ]]
+    then
+        cat >> conf/bblayers.conf <<EOF
+BBLAYERS =+ "\${RDKROOT}/meta-custom-rdkb"
+EOF
+    fi
+fi
+
+# Add meta-led only if not already present for RDK-B
+if [ "${_RDK_FLAVOR}" = "rdkb" ]
+then
+    if [[ $(grep '^BBLAYERS' conf/bblayers.conf | grep -c 'meta-led') -eq 0 ]] && [[ -d  ../meta-led ]]
+    then
+        cat >> conf/bblayers.conf <<EOF
+BBLAYERS =+ "\${RDKROOT}/meta-led"
+EOF
+    fi
+fi
