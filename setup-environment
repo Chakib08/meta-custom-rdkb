@@ -2,7 +2,6 @@
 
 unset _RDK_FLAVOR
 
-TOP_DIR=$(pwd)
 _RDK_FLAVOR="rdkb"
 
 source meta-cmf-raspberrypi/setup-environment
@@ -29,11 +28,5 @@ then
         cat >> conf/bblayers.conf <<EOF
 BBLAYERS =+ "\${RDKROOT}/meta-led"
 EOF
-    fi
-fi
-
-if [ "${_RDK_FLAVOR}" = "rdkb" ]; then
-    if [  -e "${TOP_DIR}/meta-cmf-raspberrypi/setup-environment" ]; then
-        source $TOP_DIR/meta-cmf-raspberrypi/setup-environment
     fi
 fi
