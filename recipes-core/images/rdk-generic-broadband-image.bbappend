@@ -1,1 +1,1 @@
-IMAGE_INSTALL:append = " hello-claude"
+IMAGE_INSTALL:append = " hello-claude rdkb-ab-update"

@@ -1,0 +1,261 @@
+#!/bin/sh
+# A/B image updates for RDK-B on the Raspberry Pi 4, using the firmware's one-shot "tryboot" mode.
+#
+#   mmcblk0p1  /boot: recovery kernel at the top level, slot kernels in a/ and b/
+#   mmcblk0p2  recovery system, never written by this script
+#   mmcblk0p3  slot a
+#   mmcblk0p4  slot b
+#
+# config.txt selects the committed slot. A new image is first started once through tryboot.txt, so any reset
+# before "commit" returns to the committed slot.
+
+PATH=/usr/sbin:/usr/bin:/sbin:/bin
+export PATH
+
+DISK=/dev/mmcblk0
+BOOT=/boot
+WORK=/run/rdkb-ab
+SLOT_SECTORS=4194304   # 2 GiB
+ALIGN=8192
+TRIAL_SECONDS=900
+
+die() { echo "rdkb-ab: $*" >&2; exit 1; }
+
+slot_device() {
+    case "$1" in
+        recovery) echo "${DISK}p2" ;;
+        a) echo "${DISK}p3" ;;
+        b) echo "${DISK}p4" ;;
+        *) die "unknown slot '$1'" ;;
+    esac
+}
+
+booted_slot() {
+    case " $(cat /proc/cmdline) " in
+        *" root=${DISK}p2 "*) echo recovery ;;
+        *" root=${DISK}p3 "*) echo a ;;
+        *" root=${DISK}p4 "*) echo b ;;
+        *) die "cannot tell which partition is the root filesystem" ;;
+    esac
+}
+
+committed_slot() {
+    case "$(sed -n 's/^os_prefix=//p' "$BOOT/config.txt" | tail -n 1)" in
+        "") echo recovery ;;
+        a/) echo a ;;
+        b/) echo b ;;
+        *) die "unexpected os_prefix in config.txt" ;;
+    esac
+}
+
+# The slot to write: never the running one, never the committed one
+target_slot() {
+    booted=$(booted_slot) || exit 1
+    committed=$(committed_slot) || exit 1
+    [ "$booted" = "$committed" ] || die "slot $booted is on trial: commit it, or reboot to go back to $committed"
+    if [ "$booted" = a ]; then echo b; else echo a; fi
+}
+
+require_target() {
+    target=$(target_slot) || exit 1
+    device=$(slot_device "$target")
+    [ -b "$device" ] || die "$device does not exist, run 'rdkb-ab init' first"
+    ! grep -q "^$device " /proc/mounts || die "$device is mounted"
+}
+
+install_file() {   # install_file <temporary file> <destination>, on the FAT boot partition
+    sync
+    mv -f "$1" "$2" || die "cannot write $2"
+    sync
+}
+
+cmd_status() {
+    booted=$(booted_slot) || exit 1
+    committed=$(committed_slot) || exit 1
+    echo "booted=$booted"
+    echo "committed=$committed"
+    [ "$booted" = "$committed" ] && echo "trial=no" || echo "trial=yes"
+    [ -b "${DISK}p3" ] && [ -b "${DISK}p4" ] && echo "slots=yes" || echo "slots=no"
+    sed -n 's/^imagename:/image=/p' /version.txt
+}
+
+# Add the two slot partitions in the free space after the recovery system
+cmd_init() {
+    if [ -b "${DISK}p3" ] && [ -b "${DISK}p4" ]; then
+        echo "Slots already exist"
+        return 0
+    fi
+    [ "$(booted_slot)" = recovery ] || die "init must run from the recovery system"
+    [ "$(sfdisk -d "$DISK" | grep -c "^$DISK")" -eq 2 ] || die "unexpected partition table, not changing it"
+
+    end=$(sfdisk -d "$DISK" | sed -n "s#^${DISK}p2 *: *start= *\([0-9]*\), *size= *\([0-9]*\).*#\1 \2#p" |
+        { read -r start size; echo $((start + size)); })
+    [ "$end" -gt 0 ] || die "cannot read the end of ${DISK}p2"
+    start_a=$(((end + ALIGN - 1) / ALIGN * ALIGN))
+    start_b=$((start_a + SLOT_SECTORS))
+    [ $((start_b + SLOT_SECTORS)) -le "$(cat "/sys/block/${DISK##*/}/size")" ] || die "the SD card is too small"
+
+    sfdisk -d "$DISK" > "$BOOT/partition-table.bak" || die "cannot back up the partition table"
+    sync
+    # --append only adds entries: the existing partitions are not touched
+    printf '%s\n' "start=$start_a, size=$SLOT_SECTORS, type=83" "start=$start_b, size=$SLOT_SECTORS, type=83" |
+        sfdisk --append --no-reread --wipe never --wipe-partitions never "$DISK" || die "sfdisk failed"
+    sync
+    if [ -b "${DISK}p3" ] && [ -b "${DISK}p4" ]; then
+        echo "Slots created"
+    else
+        echo "Slots created, reboot needed"
+    fi
+}
+
+cmd_target() {
+    require_target
+    echo "$target $device $(($(cat "/sys/class/block/${device##*/}/size") * 512))"
+}
+
+# stdin: gzip-compressed root filesystem. Arguments: its uncompressed size and SHA-256
+cmd_write_rootfs() {
+    size=$1 sum=$2
+    [ -n "$size" ] && [ -n "$sum" ] || die "write-rootfs needs a size and a SHA-256"
+    require_target
+    [ "$size" -le $(($(cat "/sys/class/block/${device##*/}/size") * 512)) ] || die "the image does not fit in $device"
+
+    # An interrupted update must not leave a slot that looks startable
+    rm -f "$BOOT/tryboot.txt"
+    gzip -dc | dd of="$device" bs=1M conv=fsync 2>/dev/null || die "writing $device failed"
+    sync
+    echo 3 > /proc/sys/vm/drop_caches   # read the card, not the page cache
+    actual=$(head -c "$size" "$device" | sha256sum | cut -d' ' -f1)
+    [ "$actual" = "$sum" ] || die "$device does not match the image, not usable"
+    echo "Root filesystem of slot $target written and verified"
+}
+
+# stdin: gzip-compressed boot partition of the image. Arguments: its SHA-256, and optionally --clean
+cmd_write_boot() {
+    sum=$1 clean=$2
+    [ -n "$sum" ] || die "write-boot needs a SHA-256"
+    require_target
+    trap 'umount "$WORK/boot" "$WORK/slot" "$WORK/root" 2>/dev/null; rm -rf "$WORK/boot.img"' EXIT
+    mkdir -p "$WORK/boot" "$WORK/slot" "$WORK/root"
+
+    gzip -dc > "$WORK/boot.img"
+    [ "$(sha256sum < "$WORK/boot.img" | cut -d' ' -f1)" = "$sum" ] || die "the boot files were damaged in transfer"
+    mount -t vfat -o loop,ro "$WORK/boot.img" "$WORK/boot" || die "cannot open the boot files"
+    mount -t ext4 "$device" "$WORK/slot" || die "cannot mount $device"
+
+    # Kernel, device trees and overlays of this slot
+    dest="$BOOT/$target"
+    rm -rf "$dest"
+    needed=$(du -skc "$WORK/boot"/kernel7l.img "$WORK/boot"/bcm2711-*.dtb "$WORK/boot/overlays" | awk 'END { print $1 }')
+    free=$(df -k "$BOOT" | awk 'END { print $4 }')
+    [ $((needed + 1024)) -le "$free" ] || die "/boot has ${free}K free, ${needed}K needed"
+    mkdir -p "$dest/overlays" &&
+        cp "$WORK/boot"/kernel7l.img "$WORK/boot"/bcm2711-*.dtb "$dest/" &&
+        cp "$WORK/boot"/overlays/* "$dest/overlays/" || die "cannot copy the kernel"
+    # The firmware only uses a prefixed overlays directory if it contains a README
+    echo "Overlays of slot $target" > "$dest/overlays/README"
+    cmp "$WORK/boot/kernel7l.img" "$dest/kernel7l.img" || die "the kernel copy is damaged"
+
+    # A panic or a hang on this slot resets the board
+    sed -e "s#root=[^ ]*#root=$device#" -e 's#$# panic=10 systemd.watchdog_sec=14#' \
+        "$WORK/boot/cmdline.txt" > "$dest/cmdline.txt"
+    grep -q "root=$device " "$dest/cmdline.txt" || die "cannot set the root filesystem"
+
+    # Make sure the new image can commit itself or go back, even if it was built without this package
+    if [ ! -f "$WORK/slot/usr/sbin/rdkb-ab" ]; then
+        install -m 0755 "$0" "$WORK/slot/usr/sbin/rdkb-ab"
+        write_trial_unit > "$WORK/slot/lib/systemd/system/rdkb-ab-trial.service"
+        mkdir -p "$WORK/slot/etc/systemd/system/multi-user.target.wants"
+        ln -sf /lib/systemd/system/rdkb-ab-trial.service "$WORK/slot/etc/systemd/system/multi-user.target.wants/"
+    fi
+
+    # Keep the board's SSH identity, and its settings unless asked not to
+    mkdir -p "$WORK/slot/etc/dropbear"
+    cp -p /etc/dropbear/*_host_key "$WORK/slot/etc/dropbear/" || die "cannot copy the SSH host key"
+    if [ "$clean" != "--clean" ]; then
+        # The bind mount leaves out what is mounted on top of /nvram
+        mount --bind / "$WORK/root" || die "cannot access /nvram"
+        rm -rf "$WORK/slot/nvram"
+        cp -a "$WORK/root/nvram" "$WORK/slot/nvram" || die "cannot copy /nvram"
+        umount "$WORK/root"
+    fi
+    image=$(sed -n 's/^imagename://p' "$WORK/slot/version.txt")
+    sync
+    umount "$WORK/slot" || die "cannot unmount $device"
+
+    { cat "$WORK/boot/config.txt"; printf '\n[all]\nos_prefix=%s/\n' "$target"; } > "$BOOT/tryboot.new"
+    install_file "$BOOT/tryboot.new" "$BOOT/tryboot.txt"
+    echo "image=$image"
+}
+
+write_trial_unit() {
+    cat <<EOF
+[Unit]
+Description=Return to the previous image unless this one is committed
+After=multi-user.target
+
+[Service]
+ExecStart=/usr/sbin/rdkb-ab guard
+
+[Install]
+WantedBy=multi-user.target
+EOF
+}
+
+cmd_try() {
+    target=$(target_slot) || exit 1
+    grep -q "^os_prefix=$target/" "$BOOT/tryboot.txt" 2>/dev/null || die "no new image is ready in slot $target"
+    echo "Starting slot $target once"
+    sync
+    systemctl reboot --reboot-argument="0 tryboot"
+}
+
+cmd_commit() {
+    booted=$(booted_slot) || exit 1
+    committed=$(committed_slot) || exit 1
+    if [ "$booted" = "$committed" ]; then
+        echo "Slot $booted is already committed"
+        return 0
+    fi
+    grep -q "^os_prefix=$booted/" "$BOOT/tryboot.txt" 2>/dev/null || die "tryboot.txt does not belong to slot $booted"
+    [ -f "$BOOT/config-recovery.txt" ] || cp "$BOOT/config.txt" "$BOOT/config-recovery.txt" || die "cannot save config.txt"
+    cp "$BOOT/tryboot.txt" "$BOOT/config.new" || die "cannot write to $BOOT"
+    install_file "$BOOT/config.new" "$BOOT/config.txt"
+    [ "$(committed_slot)" = "$booted" ] || die "commit failed"
+    echo "Slot $booted is now the default"
+}
+
+# Make the untouched original system the default again
+cmd_recovery() {
+    if [ "$(committed_slot)" != recovery ]; then
+        cp "$BOOT/config-recovery.txt" "$BOOT/config.new" || die "no saved recovery configuration"
+        install_file "$BOOT/config.new" "$BOOT/config.txt"
+    fi
+    echo "The recovery system starts at the next boot"
+}
+
+# Run at boot: an image on trial that nobody commits is unreachable or unwanted, so go back
+cmd_guard() {
+    [ "$(booted_slot)" != "$(committed_slot)" ] || exit 0
+    echo "Slot $(booted_slot) is on trial, going back in $TRIAL_SECONDS seconds unless it is committed"
+    sleep "$TRIAL_SECONDS"
+    [ "$(booted_slot)" != "$(committed_slot)" ] || exit 0
+    echo "Not committed, going back to slot $(committed_slot)"
+    systemctl reboot
+}
+
+command=$1
+[ $# -eq 0 ] || shift
+case "$command" in
+    status) cmd_status ;;
+    init) cmd_init ;;
+    target) cmd_target ;;
+    write-rootfs) cmd_write_rootfs "$@" ;;
+    write-boot) cmd_write_boot "$@" ;;
+    try) cmd_try ;;
+    commit) cmd_commit ;;
+    recovery) cmd_recovery ;;
+    guard) cmd_guard ;;
+    trial-unit) write_trial_unit ;;   # used by the recipe
+    *) echo "Usage: rdkb-ab status|init|target|write-rootfs|write-boot|try|commit|recovery" >&2; exit 2 ;;
+esac
