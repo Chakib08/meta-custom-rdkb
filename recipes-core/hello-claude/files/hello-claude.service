@@ -1,0 +1,15 @@
+[Unit]
+Description=Hello Claude greeting
+# Run after the boot target is reached, so that this oneshot never delays it.
+After=multi-user.target
+
+[Service]
+Type=oneshot
+ExecStart=/usr/bin/hello-claude.sh
+# A oneshot has no start timeout by default.
+TimeoutStartSec=30
+StandardOutput=journal
+StandardError=journal
+
+[Install]
+WantedBy=multi-user.target
