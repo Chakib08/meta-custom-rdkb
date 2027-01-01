@@ -1,1 +1,1 @@
-IMAGE_INSTALL:append = " hello-claude rdkb-ab-update libgpiod libgpiod-tools"
+IMAGE_INSTALL:append = " rdkb-ab-update libgpiod libgpiod-tools"
